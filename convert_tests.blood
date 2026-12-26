@@ -1,0 +1,104 @@
+/// Tests for converting Blood benchmark JSON formats and running the CLI.
+namespace benchfmt
+
+test "convert_blood_json converts blood bench --json envelope" {
+    let payload = """
+    {"ok":true,"benchmarks":[{"name":"app.bench_copy","stats":{"samples":2,"iters_per_sample":1000,"total_iters":2000,"total_ns":18000,"min_ns_per_iter":8.0,"median_ns_per_iter":9.0,"mean_ns_per_iter":9.0,"p95_ns_per_iter":10.0,"max_ns_per_iter":10.0,"allocs_per_iter":2.0,"heap_bytes_per_iter":64.0,"buffer_copies_per_iter":1.0},"bytes_per_iter":32,"mb_per_sec":3555.5,"hw":{"instr_per_iter":18.5,"cycles_per_iter":9.25,"branch_misses_per_iter":null,"cache_misses_per_iter":null},"rss_bytes":1024,"peak_rss_bytes":2048,"checksum":7,"batch_ns":[8000,10000]}]}
+    """
+    let opts = ConvertOptions {
+        pkg: .Some("app"),
+        cpu_procs: .Some(2),
+        include_hw: true,
+        include_copies: true,
+    }
+    let hdr = Header { goos: "linux", goarch: "amd64", pkg: "app" }
+    let out = convert_blood_json_with(payload, hdr, opts)?
+    let summary = validate_text(out, true)?
+    assert summary.headers == 3
+    assert summary.records == 2
+    assert out.contains("pkg: app\n")
+    assert out.contains("BenchmarkApp.bench_copy-2\t")
+    assert out.contains("         8.000 ns/op")
+    assert out.contains("        10.00 ns/op")
+    assert out.contains(" 4000.00 MB/s")
+    assert out.contains(" 3200.00 MB/s")
+    assert out.contains("      64 B/op")
+    assert out.contains("       2 allocs/op")
+    assert out.contains("         1.000 buffer-copies/op")
+    assert out.contains("         9.250 cyc/op")
+    assert out.contains("        18.50 instr/op")
+}
+
+test "convert_blood_json converts --save JSONL baseline snapshots" {
+    let payload = """
+    {"v":1,"head":"abc1234","target":"x86_64-linux","rows":[{"name":"bench_sum","ck":1,"ips":100,"batch_ns":[500,600],"median_ns":5.5,"p95_ns":6.0,"insts":12.0,"cycles":6.0,"allocs":0.0,"heap_bytes":0.0,"buffer_copies":0.0}]}
+    """
+    let hdr = Header { goos: "linux", goarch: "amd64", pkg: "blood" }
+    let out = convert_blood_json_with(payload, hdr, ConvertOptions {})?
+    let summary = validate_text(out, true)?
+    assert summary.headers == 5
+    assert summary.records == 2
+    assert out.contains("commit: abc1234\n")
+    assert out.contains("target: x86_64-linux\n")
+    assert out.contains("BenchmarkBench_sum\t")
+}
+
+test "convert_bbench_json converts bbench v1 samples and skips disqualified rows" {
+    let payload = """
+    {"schema":"bbench.v1","version":"0.1.0","publication_tier":"publishable","host":{"os":"Linux","kernel":"6.1","arch":"x86_64","cpu":"AMD EPYC","cores":8},"results":[{"name":"bgrep/file=log","disqualified":false,"bytes":1000000,"samples":[{"wall_ns":2000000,"peak_rss_bytes":4096,"hw":{"instructions":500000,"cycles":250000}},{"wall_ns":2500000,"peak_rss_bytes":4096}]},{"name":"broken","disqualified":true,"samples":[{"wall_ns":100}]}]}
+    """
+    let opts = ConvertOptions { include_hw: true, include_rss: true }
+    let hdr = Header { goos: "linux", goarch: "amd64", pkg: "bbench" }
+    let out = convert_bbench_json_with(payload, hdr, opts)?
+    let summary = validate_text(out, true)?
+    assert summary.headers == 5
+    assert summary.records == 2
+    assert out.contains("goos: linux\n")
+    assert out.contains("goarch: amd64\n")
+    assert out.contains("cpu: AMD EPYC\n")
+    assert out.contains("tier: publishable\n")
+    assert out.contains("BenchmarkBgrep/file=log\t       1\t")
+    assert out.contains("  500.00 MB/s")
+    assert out.contains("      4096 peak-rss-B")
+    assert out.contains("    500000 instr/op")
+    assert !out.contains("broken")
+}
+
+test "convert_blood_json_with handles single report, verdict JSON, and rejects invalid input" {
+    let hdr = Header { goos: "linux", goarch: "amd64", pkg: "app" }
+    let single = """
+    {"name":"Hash","stats":{"samples":1,"iters_per_sample":50,"total_iters":50,"total_ns":250,"min_ns_per_iter":5.0,"median_ns_per_iter":5.0,"mean_ns_per_iter":5.0,"p95_ns_per_iter":5.0,"max_ns_per_iter":5.0,"allocs_per_iter":0.0},"batch_ns":[]}
+    """
+    let out = convert_blood_json_with(single, hdr, ConvertOptions { no_header: true })?
+    assert out.starts_with("BenchmarkHash\t      50\t         5.000 ns/op")
+
+    let verdict = """
+    {"ok":true,"status":"ok","baseline":{"v":1,"head":"deadbee","rows":[{"name":"Hash","ips":10,"batch_ns":[50],"median_ns":5.0}]}}
+    """
+    let vout = convert_blood_json_with(verdict, hdr, ConvertOptions {})?
+    assert vout.contains("commit: deadbee\n")
+    assert validate_text(vout, true)?.records == 1
+
+    assert (try convert_blood_json_with("", hdr, ConvertOptions {})).is_err()
+    assert (try convert_blood_json_with("{}", hdr, ConvertOptions {})).is_err()
+    assert (try convert_bbench_json_with("{}", hdr, ConvertOptions {})).is_err()
+}
+
+test "run_cli converts from MemFs and validates stdin" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let json = """
+        {"ok":true,"benchmarks":[{"name":"Parse","stats":{"samples":1,"iters_per_sample":10,"total_iters":10,"total_ns":100,"min_ns_per_iter":10.0,"median_ns_per_iter":10.0,"mean_ns_per_iter":10.0,"p95_ns_per_iter":10.0,"max_ns_per_iter":10.0,"allocs_per_iter":1.0,"heap_bytes_per_iter":32.0,"buffer_copies_per_iter":0.0},"batch_ns":[100]}]}
+        """
+        std.sys.write_text("in.json", json)?
+        let code = run_cli(["blood", "--pkg", "codec", "in.json"])
+        assert code == 0
+        let converted = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.Stdio.Capture.feed_text(converted)
+        let vcode = run_cli(["validate", "--strict"])
+        assert vcode == 0
+        let vout = std.sys.Stdio.Capture.stdout_text()?
+        assert vout == "ok: 3 headers, 1 records, 0 ignored\n"
+    }
+}

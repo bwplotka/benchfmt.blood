@@ -1,0 +1,5 @@
+Package {
+    name: "benchfmt"
+    version: "0.1.0"
+    entry: "benchfmt.main"
+}

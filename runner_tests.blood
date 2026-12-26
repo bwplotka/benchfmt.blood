@@ -1,0 +1,126 @@
+/// Tests for BenchTime parsing, CLI flags, filtering, Bencher, and Suite.
+namespace benchfmt
+
+test "parse_benchtime handles Go durations and iteration counts" {
+    assert parse_benchtime("2s")? == .Duration { ns: 2_000_000_000 }
+    assert parse_benchtime("500ms")? == .Duration { ns: 500_000_000 }
+    assert parse_benchtime("250us")? == .Duration { ns: 250_000 }
+    assert parse_benchtime("250µs")? == .Duration { ns: 250_000 }
+    assert parse_benchtime("10ns")? == .Duration { ns: 10 }
+    assert parse_benchtime("1.5s")? == .Duration { ns: 1_500_000_000 }
+    assert parse_benchtime("1000x")? == .Iterations { count: 1000 }
+
+    assert (try parse_benchtime("")).is_err()
+    assert (try parse_benchtime("0x")).is_err()
+    assert (try parse_benchtime("-1s")).is_err()
+    assert (try parse_benchtime("5h")).is_err()
+}
+
+test "parse_suite_args supports Go and -test flags" {
+    let args = ["-run", "^$", "-bench", "^BenchmarkDecode", "-benchtime=250ms", "-count", "6", "-cpu", "2", "-benchmem", "--pkg", "my/pkg", "--skip", "slow"]
+    let cfg = parse_suite_args(args)?
+    assert cfg.filter == .Some("^BenchmarkDecode")
+    assert cfg.benchtime == .Duration { ns: 250_000_000 }
+    assert cfg.count == 6
+    assert cfg.cpu_procs == 2
+    assert cfg.benchmem
+    assert cfg.pkg_override == .Some("my/pkg")
+    assert cfg.skip.len() == 1
+    assert cfg.skip[0] == "slow"
+
+    assert (try parse_suite_args(["-count", "0"])).is_err()
+    assert (try parse_suite_args(["--bogus"])).is_err()
+}
+
+test "matches_filter handles prefixes, dot, exact, and skip" {
+    let cfg = SuiteConfig {
+        filter: .Some("^BenchmarkDecode"),
+        skip: ["slow"],
+    }
+    assert matches_filter(cfg, "Decode/fast")
+    assert !matches_filter(cfg, "Decode/slow")
+    assert !matches_filter(cfg, "Encode/fast")
+
+    let all = SuiteConfig { filter: .Some(".") }
+    assert matches_filter(all, "Anything")
+
+    let exact = SuiteConfig { filter: .Some("Decode/a"), exact: true }
+    assert matches_filter(exact, "Decode/a")
+    assert !matches_filter(exact, "Decode/ab")
+}
+
+test "Bencher runs exact fixed iterations and formats valid record" {
+    let b = new_bencher("Sum/k=4", .Iterations { count: 4 }, 2)
+    b.set_bytes(32)
+    b.report_allocs()
+    b.report_copies()
+    b.reset_timer()
+    let calls: u64 = 0
+    while b.step() {
+        calls += 1
+    }
+    assert calls == 4
+    assert b.iterations() == 4
+    b.report_metric(32.0, "wire-B/op")?
+    let rec = b.finish()
+    let line = format_record(rec)?
+    let summary = validate_text(line, true)?
+    assert summary.records == 1
+    assert line.starts_with("BenchmarkSum/k=4-2\t       4\t")
+    assert line.contains("B/op")
+    assert line.contains("allocs/op")
+    assert line.contains("buffer-copies/op")
+    assert line.contains("wire-B/op")
+}
+
+test "Suite emits valid benchfmt lines for fixed-iteration epochs" {
+    provide { std.sys.Stdio.Capture } {
+        let cfg = SuiteConfig {
+            benchtime: .Iterations { count: 5 },
+            count: 2,
+            cpu_procs: 2,
+            benchmem: true,
+        }
+        let hdr = Header { goos: "linux", goarch: "amd64", pkg: "demo/pkg" }
+        let suite = new_suite_with(hdr, cfg)
+        suite.with_header("lang", "blood")
+        let total_iters: u64 = 0
+        suite.bench("Sum/n=5") { mut b =>
+            b.set_bytes(16)
+            b.reset_timer()
+            let acc: u64 = 0
+            while b.step() {
+                acc += 1
+                total_iters += 1
+            }
+            let _ = acc.black_box()
+            b.report_metric(16.0, "wire-B/op")?
+        }?
+        assert total_iters == 10
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let summary = validate_text(out, true)?
+        assert summary.headers == 4
+        assert summary.records == 2
+        assert out.contains("pkg: demo/pkg\n")
+        assert out.contains("lang: blood\n")
+        assert out.contains("BenchmarkSum/n=5-2\t")
+        assert out.contains("B/op")
+        assert out.contains("allocs/op")
+        assert out.contains("wire-B/op")
+    }
+}
+
+test "Suite epochs cursor supports filtered skip and --list" {
+    provide { std.sys.Stdio.Capture } {
+        let cfg = SuiteConfig {
+            filter: .Some("Keep"),
+            list_only: true,
+        }
+        let hdr = Header { goos: "linux", goarch: "amd64", pkg: "demo" }
+        let suite = new_suite_with(hdr, cfg)
+        assert suite.epochs("Drop")? == 0
+        assert suite.epochs("Keep/x=1")? == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "BenchmarkKeep/x=1: benchmark\n"
+    }
+}

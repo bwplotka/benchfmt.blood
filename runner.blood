@@ -1,0 +1,603 @@
+/// Go-style microbenchmark runner built on top of `std.perf` intrinsics.
+///
+/// Mirrors `go test -bench` and `benchfmt.rs` (`BenchTime`, `-count` independent calibrated
+/// epochs, `/key=value` flat benchmark names, and `report_metric`) while keeping a
+/// closure-free `while b.step()` cursor so local borrows, `needs`, and `fails` work naturally.
+namespace benchfmt
+
+priv const DEFAULT_BENCHTIME_NS: u64 = 1_000_000_000
+priv const MAX_BENCH_ITERS: u64 = 1_000_000_000
+
+/// Target duration or fixed iteration count for each measured epoch (`-benchtime`).
+@derive(std.Eq, std.Show, Copy)
+pub enum BenchTime {
+    Duration { ns: u64 },
+    Iterations { count: u64 },
+}
+
+/// Parses a Go-compatible `-benchtime` value such as `2s`, `500ms`, `250us`, `100ns`, `1m`, or `1000x`.
+pub fn parse_benchtime(raw: str) -> BenchTime fails { FormatError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail FormatError { message: "benchtime must not be empty" }
+    }
+    if s.ends_with("x") {
+        let num = s[0..s.len() - 1].clone()
+        let count = std.num.parse_u64(num) catch {
+            std.Malformed { .. } => fail FormatError { message: "invalid iteration benchtime '${raw}'" },
+            std.Overflow { .. } => fail FormatError { message: "iteration benchtime '${raw}' overflows u64" },
+        }
+        if count == 0 {
+            fail FormatError { message: "iteration benchtime must be > 0" }
+        }
+        return .Iterations { count }
+    }
+
+    let (num_str, scale): (str, f64) = if s.ends_with("ns") {
+        (s[0..s.len() - 2].clone(), 1.0)
+    } else if s.ends_with("us") {
+        (s[0..s.len() - 2].clone(), 1_000.0)
+    } else if s.ends_with("µs") {
+        (s[0..s.len() - 3].clone(), 1_000.0)
+    } else if s.ends_with("ms") {
+        (s[0..s.len() - 2].clone(), 1_000_000.0)
+    } else if s.ends_with("s") {
+        (s[0..s.len() - 1].clone(), 1_000_000_000.0)
+    } else if s.ends_with("m") {
+        (s[0..s.len() - 1].clone(), 60_000_000_000.0)
+    } else {
+        fail FormatError { message: "unsupported duration unit in '${raw}' (expected ns, us, ms, s, m, or Nx)" }
+    }
+
+    let val = std.num.parse_f64(num_str) catch {
+        std.Malformed { .. } => fail FormatError { message: "invalid duration '${raw}'" }
+    }
+    if !val.is_finite() || val <= 0.0 {
+        fail FormatError { message: "duration '${raw}' must be finite and > 0" }
+    }
+    let ns_f = val * scale
+    if !ns_f.is_finite() || ns_f >= 1.8e19 {
+        fail FormatError { message: "duration '${raw}' overflows u64 nanoseconds" }
+    }
+    let ns = (ns_f + 0.5).to_u64()
+    if ns == 0 {
+        fail FormatError { message: "duration '${raw}' must be > 0ns" }
+    }
+    .Duration { ns }
+}
+
+/// CLI options parsed for [[Suite]].
+@derive(std.Eq, std.Show)
+pub struct SuiteConfig {
+    pub filter: Option<str> = .None,
+    pub skip: Vec<str> = [],
+    pub exact: bool = false,
+    pub benchtime: BenchTime = .Duration { ns: DEFAULT_BENCHTIME_NS },
+    pub count: u64 = 1,
+    pub cpu_procs: u64 = 1,
+    pub benchmem: bool = false,
+    pub include_copies: bool = false,
+    pub pkg_override: Option<str> = .None,
+    pub list_only: bool = false,
+    pub test_mode: bool = false,
+    pub show_help: bool = false,
+}
+
+/// Usage text for a benchmark binary built with [[Suite]].
+pub fn suite_usage() -> str {
+    let s = "Usage: <bench-binary> [OPTIONS] [FILTER]\n\n"
+    s.push("Go-compatible options:\n")
+    s.push("  -bench, -test.bench PATTERN             Run benchmarks matching PATTERN (`.` runs all).\n")
+    s.push("  -benchtime, -test.benchtime DURATION    Target duration (2s, 500ms) or count (1000x).\n")
+    s.push("  -count, -test.count N                   Repeat each benchmark N epochs (default: 1).\n")
+    s.push("  -cpu, -test.cpu N                       Set -N CPU suffix on benchmark names.\n")
+    s.push("  -benchmem, -test.benchmem               Always report B/op and allocs/op.\n")
+    s.push("  -run, -test.run PATTERN                 Accepted for go test compatibility (ignored).\n\n")
+    s.push("Additional options:\n")
+    s.push("  --pkg PKG                               Override pkg: metadata header line.\n")
+    s.push("  --copies                                Include buffer-copies/op metric.\n")
+    s.push("  --list                                  List benchmark names without running them.\n")
+    s.push("  --exact                                 Require exact benchmark name match.\n")
+    s.push("  --skip PATTERN                          Skip benchmarks matching PATTERN.\n")
+    s.push("  --test                                  Run one 1x smoke epoch per benchmark.\n")
+    s.push("  -h, --help                              Print this help text.\n")
+    s
+}
+
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    let eq = arg.find("=") catch { NotFound { .. } => return (arg.clone(), .None) }
+    (arg[0..eq].clone(), .Some(arg[eq + 1..arg.len()].clone()))
+}
+
+priv fn take_flag_value(args: [str], mut idx: u64, flag: str, inline: Option<str>) -> (str, u64) fails { FormatError } {
+    if inline is .Some(v) {
+        return (v.clone(), idx)
+    }
+    if idx + 1 >= args.len() {
+        fail FormatError { message: "flag '${flag}' requires a value" }
+    }
+    idx += 1
+    (args[idx].clone(), idx)
+}
+
+priv fn parse_pos_u64(raw: str, flag: str) -> u64 fails { FormatError } {
+    let n = std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } => fail FormatError { message: "invalid integer '${raw}' for ${flag}" },
+        std.Overflow { .. } => fail FormatError { message: "integer '${raw}' overflows u64 for ${flag}" },
+    }
+    if n == 0 {
+        fail FormatError { message: "${flag} must be >= 1" }
+    }
+    n
+}
+
+priv fn parse_opt_bool(raw: Option<str>, flag: str) -> bool fails { FormatError } {
+    match raw {
+        .None => true,
+        .Some(v) => std.num.parse_bool(v.trim()) catch {
+            std.Malformed { .. } => fail FormatError { message: "invalid boolean '${v}' for ${flag}" }
+        },
+    }
+}
+
+/// Parses Go-compatible benchmark CLI flags into a [[SuiteConfig]].
+pub fn parse_suite_args(args: [str]) -> SuiteConfig fails { FormatError } {
+    let cfg = SuiteConfig {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            cfg.show_help = true
+        } else if arg == "--list" {
+            cfg.list_only = true
+        } else if arg == "--exact" {
+            cfg.exact = true
+        } else if arg == "--test" {
+            cfg.test_mode = true
+        } else if arg == "--copies" {
+            cfg.include_copies = true
+        } else if arg.starts_with("-") {
+            let (flag, inline) = split_flag_eq(arg)
+            if flag == "-bench" || flag == "--bench" || flag == "-test.bench" || flag == "--filter" {
+                let (val, next_i) = take_flag_value(args, mut i, flag, inline)?
+                i = next_i
+                cfg.filter = .Some(val)
+            } else if flag == "-benchtime" || flag == "--benchtime" || flag == "-test.benchtime" {
+                let (val, next_i) = take_flag_value(args, mut i, flag, inline)?
+                i = next_i
+                cfg.benchtime = parse_benchtime(val)?
+            } else if flag == "-count" || flag == "--count" || flag == "-test.count" {
+                let (val, next_i) = take_flag_value(args, mut i, flag, inline)?
+                i = next_i
+                cfg.count = parse_pos_u64(val, flag)?
+            } else if flag == "-cpu" || flag == "--cpu" || flag == "-test.cpu" {
+                let (val, next_i) = take_flag_value(args, mut i, flag, inline)?
+                i = next_i
+                cfg.cpu_procs = parse_pos_u64(val, flag)?
+            } else if flag == "-benchmem" || flag == "--benchmem" || flag == "-test.benchmem" {
+                cfg.benchmem = parse_opt_bool(inline, flag)?
+            } else if flag == "-run" || flag == "-test.run" {
+                let (_, next_i) = take_flag_value(args, mut i, flag, inline)?
+                i = next_i
+            } else if flag == "--pkg" {
+                let (val, next_i) = take_flag_value(args, mut i, flag, inline)?
+                i = next_i
+                cfg.pkg_override = .Some(val)
+            } else if flag == "--skip" {
+                let (val, next_i) = take_flag_value(args, mut i, flag, inline)?
+                i = next_i
+                cfg.skip.push(val)
+            } else {
+                fail FormatError { message: "unknown benchmark flag '${arg}'" }
+            }
+        } else {
+            cfg.filter = .Some(arg)
+        }
+        i += 1
+    }
+    cfg
+}
+
+priv fn normalize_filter(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("^") {
+        s = s[1..s.len()].clone()
+    }
+    if s.ends_with("$$") {
+        s = s[0..s.len() - 1].clone()
+    }
+    if s.starts_with("Benchmark") {
+        s = s[9..s.len()].clone()
+    }
+    s
+}
+
+/// Returns `true` when `name` passes the filter and skip lists in `cfg`.
+pub fn matches_filter(cfg: SuiteConfig, name: str) -> bool {
+    let sanitized = sanitize_name(name)
+    let full = "Benchmark${sanitized}"
+    for pat in cfg.skip {
+        let p = normalize_filter(pat)
+        if !p.is_empty() && (sanitized.contains(p) || full.contains(pat)) {
+            return false
+        }
+    }
+    let .Some(raw_filter) = cfg.filter else { return true }
+    let trimmed = raw_filter.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".*" || trimmed == "^.$$" || trimmed == "^.*$$" {
+        return true
+    }
+    let norm = normalize_filter(trimmed)
+    if norm.is_empty() {
+        return true
+    }
+    if cfg.exact {
+        sanitized == norm || full == trimmed || name == trimmed
+    } else {
+        sanitized.contains(norm) || full.contains(trimmed) || name.contains(norm)
+    }
+}
+
+priv fn round_up_125(n: u64) -> u64 {
+    if n <= 1 {
+        return 1
+    }
+    let base: u64 = 1
+    while base <= MAX_BENCH_ITERS / 10 && base * 10 <= n {
+        base *= 10
+    }
+    if n <= base {
+        base
+    } else if n <= base * 2 {
+        base * 2
+    } else if n <= base * 5 {
+        base * 5
+    } else if base <= MAX_BENCH_ITERS / 10 {
+        base * 10
+    } else {
+        MAX_BENCH_ITERS
+    }
+}
+
+priv fn next_calibrated_iters(prev: u64, elapsed_ns: u64, target_ns: u64) -> u64 {
+    if prev >= MAX_BENCH_ITERS {
+        return MAX_BENCH_ITERS
+    }
+    let scaled: u64 = if elapsed_ns == 0 {
+        if prev <= MAX_BENCH_ITERS / 100 { prev * 100 } else { MAX_BENCH_ITERS }
+    } else {
+        let ratio = (target_ns.to_f64() * 1.2) / elapsed_ns.to_f64()
+        let est_f = prev.to_f64() * ratio
+        let max_jump: u64 = if prev <= MAX_BENCH_ITERS / 100 { prev * 100 } else { MAX_BENCH_ITERS }
+        if !est_f.is_finite() || est_f >= max_jump.to_f64() {
+            max_jump
+        } else if est_f <= prev.to_f64() {
+            if prev <= MAX_BENCH_ITERS / 2 { prev * 2 } else { MAX_BENCH_ITERS }
+        } else {
+            est_f.to_u64()
+        }
+    }
+    let rounded = round_up_125(scaled)
+    if rounded <= prev {
+        if prev < MAX_BENCH_ITERS { prev + 1 } else { MAX_BENCH_ITERS }
+    } else if rounded > MAX_BENCH_ITERS {
+        MAX_BENCH_ITERS
+    } else {
+        rounded
+    }
+}
+
+priv fn sub_sat(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0 }
+}
+
+/// Closure-free microbenchmark cursor for one epoch (`while b.step() { ... }`).
+///
+/// Code before the first `step()` call runs untimed. When calibrating against a duration,
+/// call [[Bencher.step]] in a `while` loop; once calibration completes, the timed pass runs
+/// `N` iterations with a single decrement and branch per iteration.
+pub struct Bencher {
+    priv rem: u64,
+    priv name: str,
+    priv cpu_procs: u64,
+    priv target: BenchTime,
+    priv phase: u8,
+    priv iters: u64,
+    priv start_ns: u64,
+    priv elapsed_ns: u64,
+    priv start_allocs: u64,
+    priv delta_allocs: u64,
+    priv start_heap_bytes: u64,
+    priv delta_heap_bytes: u64,
+    priv start_copies: u64,
+    priv delta_copies: u64,
+    priv bytes_per_op: u64,
+    priv track_allocs: bool,
+    priv track_copies: bool,
+    priv extra_metrics: Vec<Metric>,
+    priv calibrate_steps: u64,
+}
+
+priv const PHASE_INIT: u8 = 0
+priv const PHASE_CALIBRATE: u8 = 1
+priv const PHASE_RUN: u8 = 2
+priv const PHASE_DONE: u8 = 3
+priv const MAX_CALIBRATE_STEPS: u64 = 12
+
+/// Creates a [[Bencher]] for one epoch of `name` with the given target and CPU suffix.
+///
+/// Enable allocation or buffer-copy tracking with [[Bencher.report_allocs]] and
+/// [[Bencher.report_copies]].
+pub fn new_bencher(name: str, target: BenchTime, cpu_procs: u64) -> Bencher {
+    Bencher {
+        rem: 0,
+        name: name.clone(),
+        cpu_procs,
+        target,
+        phase: PHASE_INIT,
+        iters: 0,
+        start_ns: 0,
+        elapsed_ns: 0,
+        start_allocs: 0,
+        delta_allocs: 0,
+        start_heap_bytes: 0,
+        delta_heap_bytes: 0,
+        start_copies: 0,
+        delta_copies: 0,
+        bytes_per_op: 0,
+        track_allocs: false,
+        track_copies: false,
+        extra_metrics: [],
+        calibrate_steps: 0,
+    }
+}
+
+/// Records the number of bytes processed per single operation to emit decimal `MB/s`.
+pub fn Bencher.set_bytes(mut b: Bencher, bytes: u64) {
+    b.bytes_per_op = bytes
+}
+
+/// Enables thread-local `B/op` and `allocs/op` reporting for this benchmark.
+pub fn Bencher.report_allocs(mut b: Bencher) {
+    b.track_allocs = true
+}
+
+/// Enables thread-local `buffer-copies/op` reporting for this benchmark.
+pub fn Bencher.report_copies(mut b: Bencher) {
+    b.track_copies = true
+}
+
+/// Adds or replaces a custom `(unit, value)` metric on the emitted [[Record]].
+///
+/// Matches Go's `testing.B.ReportMetric`: setting `"ns/op"` to `0.0` suppresses the default
+/// timing column, and re-reporting the same unit overwrites the earlier value.
+pub fn Bencher.report_metric(mut b: Bencher, value: f64, unit: str) fails { FormatError } {
+    validate_metric(unit, value)?
+    insert_or_replace_metric(mut b.extra_metrics, unit, value)
+}
+
+/// Resets the monotonic timer and thread-local allocation counters after one-time setup.
+pub fn Bencher.reset_timer(mut b: Bencher) {
+    b.start_allocs = std.perf.heap_allocs()
+    b.start_heap_bytes = std.perf.heap_bytes()
+    b.start_copies = std.perf.buffer_copies()
+    b.start_ns = std.perf.now_ns()
+}
+
+/// Returns the iteration count `N` chosen for the timed pass.
+pub fn Bencher.iterations(b: Bencher) -> u64 {
+    b.iters
+}
+
+priv fn bencher_begin_timed(mut b: Bencher, n: u64) {
+    let count: u64 = if n == 0 { 1 } else { n }
+    b.phase = PHASE_RUN
+    b.iters = count
+    b.rem = count - 1
+    b.start_allocs = std.perf.heap_allocs()
+    b.start_heap_bytes = std.perf.heap_bytes()
+    b.start_copies = std.perf.buffer_copies()
+    b.start_ns = std.perf.now_ns()
+}
+
+priv fn bencher_advance(mut b: Bencher) -> bool {
+    if b.phase == PHASE_INIT {
+        match b.target {
+            .Iterations { count } => {
+                bencher_begin_timed(mut b, count)
+                true
+            },
+            .Duration { ns: _ } => {
+                b.phase = PHASE_CALIBRATE
+                b.iters = 1
+                b.rem = 0
+                b.calibrate_steps = 1
+                b.start_ns = std.perf.now_ns()
+                true
+            },
+        }
+    } else if b.phase == PHASE_CALIBRATE {
+        let now = std.perf.now_ns()
+        let elapsed = sub_sat(now, b.start_ns)
+        let target_ns: u64 = match b.target {
+            .Duration { ns } => ns,
+            .Iterations { count: _ } => 1,
+        }
+        // Guard against a flat/virtual clock by bounding calibration rounds.
+        if elapsed >= target_ns || b.iters >= MAX_BENCH_ITERS || b.calibrate_steps >= MAX_CALIBRATE_STEPS {
+            bencher_begin_timed(mut b, b.iters)
+            true
+        } else {
+            let next = next_calibrated_iters(b.iters, elapsed, target_ns)
+            b.iters = next
+            b.rem = next - 1
+            b.calibrate_steps += 1
+            b.start_ns = std.perf.now_ns()
+            true
+        }
+    } else if b.phase == PHASE_RUN {
+        let end_ns = std.perf.now_ns()
+        let end_allocs = std.perf.heap_allocs()
+        let end_heap = std.perf.heap_bytes()
+        let end_copies = std.perf.buffer_copies()
+        b.elapsed_ns = sub_sat(end_ns, b.start_ns)
+        b.delta_allocs = sub_sat(end_allocs, b.start_allocs)
+        b.delta_heap_bytes = sub_sat(end_heap, b.start_heap_bytes)
+        b.delta_copies = sub_sat(end_copies, b.start_copies)
+        b.phase = PHASE_DONE
+        b.rem = 0
+        false
+    } else {
+        false
+    }
+}
+
+/// Advances the benchmark by one iteration (single decrement and branch on the hot path).
+@inline
+pub fn Bencher.step(mut b: Bencher) -> bool {
+    if b.rem > 0 {
+        b.rem -= 1
+        true
+    } else {
+        bencher_advance(mut b)
+    }
+}
+
+/// Builds the [[Record]] for this completed epoch.
+pub fn Bencher.finish(b: Bencher) -> Record {
+    let n: u64 = if b.iters == 0 { 1 } else { b.iters }
+    let ns_per_op = b.elapsed_ns.to_f64() / n.to_f64()
+    let mb_per_sec: Option<f64> = if b.bytes_per_op > 0 && ns_per_op > 0.0 {
+        .Some((b.bytes_per_op.to_f64() * 1000.0) / ns_per_op)
+    } else {
+        .None
+    }
+    let alloc_bytes: Option<u64> = if b.track_allocs {
+        .Some(b.delta_heap_bytes / n)
+    } else {
+        .None
+    }
+    let allocs: Option<u64> = if b.track_allocs {
+        .Some(b.delta_allocs / n)
+    } else {
+        .None
+    }
+    let extras = b.extra_metrics.clone()
+    if b.track_copies {
+        extras.push(Metric { unit: "buffer-copies/op", value: b.delta_copies.to_f64() / n.to_f64() })
+    }
+    Record {
+        name: b.name.clone(),
+        cpu_procs: .Some(b.cpu_procs),
+        iterations: n,
+        ns_per_op,
+        mb_per_sec,
+        alloc_bytes_per_op: alloc_bytes,
+        allocs_per_op: allocs,
+        extra_metrics: extras,
+    }
+}
+
+/// Runs benchmarks in `benchfmt` format using Go-compatible configuration.
+pub struct Suite {
+    pub header: Header,
+    pub config: SuiteConfig,
+    priv header_written: bool,
+    priv help_written: bool,
+}
+
+/// Creates a [[Suite]] with an explicit [[Header]] and [[SuiteConfig]] (no host syscalls).
+pub fn new_suite_with(header: Header, config: SuiteConfig) -> Suite {
+    let hdr = header.clone()
+    if config.pkg_override is .Some(p) {
+        hdr.pkg = p.clone()
+    }
+    Suite {
+        header: hdr,
+        config: config.clone(),
+        header_written: false,
+        help_written: false,
+    }
+}
+
+/// Creates a [[Suite]] for `pkg` using the given [[SuiteConfig]].
+pub fn new_suite(pkg: str, config: SuiteConfig) -> Suite {
+    let effective_pkg = match config.pkg_override {
+        .Some(p) => p.clone(),
+        .None => pkg.clone(),
+    }
+    new_suite_with(detect_header(effective_pkg), config)
+}
+
+/// Creates a [[Suite]] from process arguments and populates `cpu:` on Linux when readable.
+pub fn suite_from_env(pkg: str) -> Suite needs { std.sys.Env, std.sys.Fs } fails { FormatError } {
+    let args = std.os.args()
+    let cfg = parse_suite_args(args.view_of())?
+    let suite = new_suite(pkg, cfg)
+    suite.header.cpu = detect_cpu_model()
+    suite
+}
+
+/// Appends a custom `key: value` metadata line to the suite's header.
+pub fn Suite.with_header(mut s: Suite, key: str, value: str) {
+    s.header.extra.push(HeaderField { key: key.clone(), value: value.clone() })
+}
+
+/// Returns the number of epochs to execute for `name` (0 when skipped, filtered, or `--help`/`--list`).
+pub fn Suite.epochs(mut s: Suite, name: str) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.config.show_help {
+        if !s.help_written {
+            s.help_written = true
+            let msg = suite_usage()
+            std.sys.Stdio.write_out(msg)?
+        }
+        return 0
+    }
+    if !matches_filter(s.config, name) {
+        return 0
+    }
+    if s.config.list_only {
+        let line = "Benchmark${sanitize_name(name)}: benchmark\n"
+        std.sys.Stdio.write_out(line)?
+        return 0
+    }
+    if s.config.test_mode { 1 } else { s.config.count }
+}
+
+/// Creates a fresh [[Bencher]] for one epoch of `name`.
+pub fn Suite.start(s: Suite, name: str) -> Bencher {
+    let target: BenchTime = if s.config.test_mode {
+        .Iterations { count: 1 }
+    } else {
+        s.config.benchtime
+    }
+    let b = new_bencher(name, target, s.config.cpu_procs)
+    if s.config.benchmem {
+        b.report_allocs()
+    }
+    if s.config.include_copies {
+        b.report_copies()
+    }
+    b
+}
+
+/// Formats and writes one [[Record]] to stdout, emitting the header lazily on the first record.
+pub fn Suite.emit(mut s: Suite, rec: Record) needs { std.sys.Stdio } fails { FormatError, std.sys.IoError } {
+    if !s.header_written {
+        let hdr = format_header(s.header)?
+        std.sys.Stdio.write_out(hdr)?
+        s.header_written = true
+    }
+    let line = format_record(rec)?
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Runs `body` for `s.epochs(name)` independent epochs and writes each `benchfmt` line to stdout.
+pub fn Suite.bench(mut s: Suite, name: str, body: (mut Bencher) -> () fails E) needs { std.sys.Stdio } fails { FormatError, std.sys.IoError, E } {
+    let count = s.epochs(name)?
+    for _ in 0..count {
+        let b = s.start(name)
+        body(mut b)?
+        s.emit(b.finish())?
+    }
+}

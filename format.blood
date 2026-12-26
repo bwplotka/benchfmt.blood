@@ -1,0 +1,630 @@
+/// Go Benchmark Data Format (proposal 14313) writer, sanitizer, and validator.
+///
+/// Produces plain-text output compatible with `golang.org/x/perf/cmd/benchstat`
+/// using zero capabilities and zero `unsafe` code.
+namespace benchfmt
+
+priv const I64_MAX_U64: u64 = 9_223_372_036_854_775_807
+priv const U64_MAX_PLUS_ONE_F64: f64 = 18_446_744_073_709_551_616.0
+
+/// Validation or formatting error for Go `benchfmt` data.
+@derive(std.Eq, std.Show)
+pub struct FormatError {
+    pub message: str,
+}
+
+priv fn fmt_err(message: str) -> FormatError {
+    FormatError { message: message.clone() }
+}
+
+/// One `key: value` metadata header pair.
+@derive(std.Eq, std.Show)
+pub struct HeaderField {
+    pub key: str,
+    pub value: str,
+}
+
+/// One `(unit, value)` metric entry reported on a benchmark line.
+@derive(std.Eq, std.Show)
+pub struct Metric {
+    pub unit: str,
+    pub value: f64,
+}
+
+/// Configuration header block emitted before benchmark records.
+@derive(std.Eq, std.Show)
+pub struct Header {
+    pub goos: str,
+    pub goarch: str,
+    pub pkg: str,
+    pub cpu: Option<str> = .None,
+    pub extra: Vec<HeaderField> = [],
+}
+
+/// Single `Benchmark...` result line representing one measured epoch.
+@derive(std.Eq, std.Show)
+pub struct Record {
+    /// Benchmark name without the leading `Benchmark` prefix (stripped if already present).
+    pub name: str,
+    /// Optional `-N` CPU suffix (omitted when `None` or `Some(1)`).
+    pub cpu_procs: Option<u64> = .None,
+    /// Number of iterations executed in this epoch (`b.N`).
+    pub iterations: u64,
+    /// Mean nanoseconds per operation.
+    pub ns_per_op: f64,
+    /// Optional decimal throughput in megabytes per second (`1e6` bytes/s).
+    pub mb_per_sec: Option<f64> = .None,
+    /// Optional heap bytes allocated per operation (`B/op`).
+    pub alloc_bytes_per_op: Option<u64> = .None,
+    /// Optional heap allocations per operation (`allocs/op`).
+    pub allocs_per_op: Option<u64> = .None,
+    /// Additional user-reported or overriding metrics (`unit`, `value`).
+    pub extra_metrics: Vec<Metric> = [],
+}
+
+/// Counts returned by [[validate_text]] after scanning a `benchfmt` stream.
+@derive(std.Eq, std.Show, Copy)
+pub struct ValidationSummary {
+    pub headers: u64,
+    pub records: u64,
+    pub ignored: u64,
+}
+
+/// Returns the Go `goos` label matching the current build target.
+pub fn target_goos() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "darwin",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+/// Returns the Go `goarch` label matching the current host CPU architecture.
+pub fn target_goarch() -> str {
+    match std.os.host_cpu() {
+        .X86_64 => "amd64",
+        .Aarch64 => "arm64",
+    }
+}
+
+/// Builds a [[Header]] populated with the current target OS and architecture.
+pub fn detect_header(pkg: str) -> Header {
+    Header {
+        goos: target_goos(),
+        goarch: target_goarch(),
+        pkg: pkg.clone(),
+    }
+}
+
+/// Reads the CPU model string from Linux `/proc/cpuinfo` when available.
+pub fn detect_cpu_model() -> Option<str> needs { std.sys.Fs } {
+    if std.os.target() != .Linux {
+        return .None
+    }
+    let text = std.sys.Fs.read_text("/proc/cpuinfo") catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    parse_cpuinfo_model(text)
+}
+
+/// Extracts the first `model name`, `Model`, `Hardware`, or `uarch` value from `/proc/cpuinfo` text.
+pub fn parse_cpuinfo_model(text: str) -> Option<str> {
+    let lines = text.lines()
+    for line in lines {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        let lhs = line[0..colon].trim()
+        if lhs == "model name" || lhs == "Model" || lhs == "Hardware" || lhs == "uarch" {
+            let rhs = line[colon + 1..line.len()].trim()
+            if !rhs.is_empty() {
+                return .Some(rhs)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_lower(c: u32) -> bool {
+    c >= 97 && c <= 122
+}
+
+priv fn is_ascii_upper(c: u32) -> bool {
+    c >= 65 && c <= 90
+}
+
+priv fn is_control_scalar(c: u32) -> bool {
+    c <= 31 || (c >= 127 && c <= 159)
+}
+
+priv fn is_whitespace_scalar(c: u32) -> bool {
+    c == 32
+        || (c >= 9 && c <= 13)
+        || c == 160
+        || c == 5760
+        || (c >= 8192 && c <= 8202)
+        || c == 8232
+        || c == 8233
+        || c == 8239
+        || c == 8287
+        || c == 12288
+        || c == 65279
+}
+
+priv fn is_lower_scalar(c: u32) -> bool {
+    // Covers ASCII plus common Latin-1 lowercase letters so `Benchmark` boundary checks match Go.
+    is_ascii_lower(c)
+        || (c >= 223 && c <= 246)
+        || (c >= 248 && c <= 255)
+}
+
+priv fn is_upper_scalar(c: u32) -> bool {
+    is_ascii_upper(c)
+        || (c >= 192 && c <= 214)
+        || (c >= 216 && c <= 222)
+}
+
+priv fn is_builtin_metric(unit: str) -> bool {
+    unit == "ns/op" || unit == "MB/s" || unit == "B/op" || unit == "allocs/op"
+}
+
+/// Validates a `benchfmt` configuration key and value against Go proposal 14313 rules.
+pub fn validate_header_kv(key: str, value: str) fails { FormatError } {
+    validate_header_key(key)?
+    for c in value.chars() {
+        if c == 10 || c == 13 {
+            fail fmt_err("benchfmt header value for '${key}' must not contain newlines")
+        }
+    }
+    if value.trim().is_empty() {
+        fail fmt_err("benchfmt header value for '${key}' must not be empty")
+    }
+}
+
+priv fn validate_header_key(key: str) fails { FormatError } {
+    if key.is_empty() {
+        fail fmt_err("benchfmt header key must not be empty")
+    }
+    let first: bool = true
+    for c in key.chars() {
+        if first {
+            if !is_lower_scalar(c) {
+                fail fmt_err("benchfmt header key '${key}' must start with a lowercase letter")
+            }
+            first = false
+        } else if is_upper_scalar(c) || is_whitespace_scalar(c) || is_control_scalar(c) || c == 58 {
+            fail fmt_err("benchfmt header key '${key}' must not contain uppercase, whitespace, control characters, or ':'")
+        }
+    }
+}
+
+/// Validates a `(unit, value)` metric pair.
+pub fn validate_metric(unit: str, value: f64) fails { FormatError } {
+    if unit.is_empty() {
+        fail fmt_err("benchmark metric unit must not be empty")
+    }
+    for c in unit.chars() {
+        if is_whitespace_scalar(c) || is_control_scalar(c) {
+            fail fmt_err("benchmark metric unit '${unit}' must not contain whitespace or control characters")
+        }
+    }
+    if !value.is_finite() {
+        fail fmt_err("benchmark metric value for '${unit}' must be finite")
+    }
+    if is_builtin_metric(unit) && value < 0.0 {
+        fail fmt_err("built-in benchmark metric '${unit}' must be >= 0")
+    }
+    if (unit == "B/op" || unit == "allocs/op") && value >= U64_MAX_PLUS_ONE_F64 {
+        fail fmt_err("built-in benchmark metric '${unit}' exceeds u64 max")
+    }
+}
+
+/// Validates every field in a [[Header]].
+pub fn validate_header(h: Header) fails { FormatError } {
+    validate_header_kv("goos", h.goos)?
+    validate_header_kv("goarch", h.goarch)?
+    validate_header_kv("pkg", h.pkg)?
+    if h.cpu is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            validate_header_kv("cpu", trimmed)?
+        }
+    }
+    for field in h.extra {
+        validate_header_kv(field.key, field.value)?
+    }
+}
+
+priv fn strip_benchmark_prefix(raw: str) -> str {
+    let cur = raw.clone()
+    loop {
+        let next: Option<str> = if cur.starts_with("Benchmark") {
+            .Some(cur[9..cur.len()].clone())
+        } else if cur.starts_with("benchmark") {
+            .Some(cur[9..cur.len()].clone())
+        } else {
+            .None
+        }
+        let .Some(rest) = next else { break }
+        let allow: bool = true
+        for c in rest.chars() {
+            allow = !is_lower_scalar(c)
+            break
+        }
+        if allow {
+            cur = rest
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+/// Normalizes a benchmark identifier into a whitespace-free Go `Benchmark*` suffix.
+///
+/// Preserves `/key=value` sub-benchmark dimensions for `benchstat` projections and
+/// keeps words such as `Benchmarking` intact while remaining idempotent.
+pub fn sanitize_name(raw: str) -> str {
+    let trimmed = strip_benchmark_prefix(raw.trim())
+    let out = std.text.with_capacity(trimmed.len() + 1)
+    let first: bool = true
+    for c in trimmed.chars() {
+        if is_whitespace_scalar(c) || is_control_scalar(c) {
+            out.push("_")
+        } else if first && is_ascii_lower(c) {
+            std.text.push_scalar(mut out, c - 32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        first = false
+    }
+    if out.is_empty() {
+        out.push("_")
+    }
+    out
+}
+
+priv fn push_right_aligned(mut out: str, text: str, width: u64) {
+    if text.len() < width {
+        let pad = width - text.len()
+        for _ in 0..pad {
+            out.push(" ")
+        }
+    }
+    out.push(text)
+}
+
+/// Appends a `(value, unit)` pair using Go `testing/benchmark.go` widths and thresholds.
+pub fn push_pretty_metric(mut out: str, raw: f64, unit: str) {
+    let x: f64 = if raw == 0.0 { 0.0 } else { raw }
+    let y: f64 = if x < 0.0 { 0.0 - x } else { x }
+    let (width, decimals): (u64, u8) = if y == 0.0 || y >= 999.95 {
+        (10, 0)
+    } else if y >= 99.995 {
+        (12, 1)
+    } else if y >= 9.9995 {
+        (13, 2)
+    } else if y >= 0.99995 {
+        (14, 3)
+    } else if y >= 0.099995 {
+        (15, 4)
+    } else if y >= 0.0099995 {
+        (16, 5)
+    } else if y >= 0.00099995 {
+        (17, 6)
+    } else {
+        (18, 7)
+    }
+    let formatted = std.text.with_capacity(24)
+    std.text.push_f64_ties_even(mut formatted, x, decimals)
+    push_right_aligned(mut out, formatted, width)
+    out.push(" ")
+    out.push(unit)
+}
+
+/// Formats a single `(value, unit)` pair using Go's `prettyPrint` widths.
+pub fn format_pretty_metric(x: f64, unit: str) -> str {
+    let out = std.text.with_capacity(32)
+    push_pretty_metric(mut out, x, unit)
+    out
+}
+
+/// Formats a validated [[Header]] block with trailing newlines.
+pub fn format_header(h: Header) -> str fails { FormatError } {
+    validate_header(h)?
+    let out = std.text.with_capacity(128)
+    out.push("goos: ${h.goos}\n")
+    out.push("goarch: ${h.goarch}\n")
+    out.push("pkg: ${h.pkg}\n")
+    if h.cpu is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            out.push("cpu: ${trimmed}\n")
+        }
+    }
+    for field in h.extra {
+        out.push("${field.key}: ${field.value}\n")
+    }
+    out
+}
+
+priv fn insert_or_replace_metric(mut custom: Vec<Metric>, unit: str, value: f64) {
+    for i in 0..custom.len() {
+        if custom[i].unit == unit {
+            custom[i].value = value
+            return
+        }
+    }
+    custom.push(Metric { unit: unit.clone(), value })
+}
+
+priv fn sort_metrics_by_unit(mut custom: Vec<Metric>) {
+    // Insertion sort avoids closure-syntax churn and handles tiny metric lists in place.
+    let n = custom.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && std.text.cmp(custom[j - 1].unit, custom[j].unit) == .Greater {
+            let tmp = custom[j - 1].clone()
+            custom[j - 1] = custom[j].clone()
+            custom[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn push_u64_padded(mut out: str, n: u64, width: u64) {
+    let digits = std.text.with_capacity(20)
+    std.text.push_u64(mut digits, n)
+    push_right_aligned(mut out, digits, width)
+}
+
+/// Formats a single [[Record]] line in Go `benchfmt` syntax, including the trailing newline.
+pub fn format_record(r: Record) -> str fails { FormatError } {
+    if !r.ns_per_op.is_finite() || r.ns_per_op < 0.0 {
+        fail fmt_err("ns_per_op must be finite and >= 0")
+    }
+    if r.iterations > I64_MAX_U64 {
+        fail fmt_err("iterations must be <= i64 max for Go benchfmt")
+    }
+    if r.mb_per_sec is .Some(mb) && !mb.is_finite() {
+        fail fmt_err("mb_per_sec must be finite")
+    }
+    if r.mb_per_sec is .Some(mb) && mb < 0.0 {
+        fail fmt_err("mb_per_sec must be >= 0")
+    }
+
+    let ns_override: Option<f64> = .None
+    let mbps_override: Option<f64> = .None
+    let bytes_override: Option<u64> = .None
+    let allocs_override: Option<u64> = .None
+    let custom: Vec<Metric> = []
+
+    for m in r.extra_metrics {
+        validate_metric(m.unit, m.value)?
+        if m.unit == "ns/op" {
+            ns_override = .Some(m.value)
+        } else if m.unit == "MB/s" {
+            mbps_override = .Some(m.value)
+        } else if m.unit == "B/op" {
+            bytes_override = .Some(m.value.to_u64())
+        } else if m.unit == "allocs/op" {
+            allocs_override = .Some(m.value.to_u64())
+        } else {
+            insert_or_replace_metric(mut custom, m.unit, m.value)
+        }
+    }
+    sort_metrics_by_unit(mut custom)
+
+    // Setting `ns/op` to 0.0 via `extra_metrics` suppresses the built-in column, matching Go.
+    let emit_ns: Option<f64> = match ns_override {
+        .Some(v) => if v == 0.0 { .None } else { .Some(v) },
+        .None => .Some(r.ns_per_op),
+    }
+    let raw_mbps: Option<f64> = match mbps_override {
+        .Some(v) => .Some(v),
+        .None => r.mb_per_sec,
+    }
+    let emit_mbps: Option<f64> = match raw_mbps {
+        .Some(v) => if v.is_finite() && v > 0.0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let emit_bytes: Option<u64> = match bytes_override {
+        .Some(v) => .Some(v),
+        .None => r.alloc_bytes_per_op,
+    }
+    let emit_allocs: Option<u64> = match allocs_override {
+        .Some(v) => .Some(v),
+        .None => r.allocs_per_op,
+    }
+
+    if emit_ns.is_none()
+        && emit_mbps.is_none()
+        && emit_bytes.is_none()
+        && emit_allocs.is_none()
+        && custom.is_empty()
+    {
+        fail fmt_err("benchmark record must emit at least one metric when ns/op is suppressed")
+    }
+
+    let suffix = sanitize_name(r.name)
+    let out = std.text.with_capacity(128)
+    out.push("Benchmark")
+    out.push(suffix)
+    if r.cpu_procs is .Some(procs) && procs > 1 {
+        out.push("-")
+        std.text.push_u64(mut out, procs)
+    }
+    out.push("\t")
+    let iters: u64 = if r.iterations == 0 { 1 } else { r.iterations }
+    push_u64_padded(mut out, iters, 8)
+
+    if emit_ns is .Some(ns) {
+        out.push("\t")
+        push_pretty_metric(mut out, ns, "ns/op")
+    }
+    if emit_mbps is .Some(mbps) {
+        let mb_txt = std.text.with_capacity(16)
+        std.text.push_f64_ties_even(mut mb_txt, mbps, 2)
+        out.push("\t")
+        push_right_aligned(mut out, mb_txt, 8)
+        out.push(" MB/s")
+    }
+    if emit_bytes is .Some(bytes) {
+        out.push("\t")
+        push_u64_padded(mut out, bytes, 8)
+        out.push(" B/op")
+    }
+    if emit_allocs is .Some(allocs) {
+        out.push("\t")
+        push_u64_padded(mut out, allocs, 8)
+        out.push(" allocs/op")
+    }
+    for m in custom {
+        out.push("\t")
+        push_pretty_metric(mut out, m.value, m.unit)
+    }
+    out.push("\n")
+    out
+}
+
+priv fn is_ascii_field_sep(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+priv fn split_fields_ascii(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_field_sep(line.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_field_sep(line.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn strip_trailing_cr(line: str) -> str {
+    let n = line.len()
+    if n > 0 && line.byte(n - 1) == 13 {
+        line[0..n - 1].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn is_benchmark_line_prefix(line: str) -> bool {
+    if !line.starts_with("Benchmark") {
+        return false
+    }
+    if line.len() == 9 {
+        return true
+    }
+    let rest = line[9..line.len()].clone()
+    for c in rest.chars() {
+        return !is_lower_scalar(c)
+    }
+    true
+}
+
+priv fn validate_benchmark_line(line: str, line_no: u64) fails { FormatError } {
+    let fields = split_fields_ascii(line)
+    if fields.len() < 4 {
+        fail fmt_err("line ${line_no}: benchmark line needs name, iterations, and at least one value/unit pair")
+    }
+    if (fields.len() - 2) % 2 != 0 {
+        fail fmt_err("line ${line_no}: benchmark line has an unpaired metric value or unit")
+    }
+    let name = fields[0].clone()
+    for c in name.chars() {
+        if is_control_scalar(c) || is_whitespace_scalar(c) {
+            fail fmt_err("line ${line_no}: benchmark name contains whitespace or control character")
+        }
+    }
+    let iters = std.num.parse_u64(fields[1]) catch {
+        std.Malformed { .. } => fail fmt_err("line ${line_no}: invalid iteration count '${fields[1]}'"),
+        std.Overflow { .. } => fail fmt_err("line ${line_no}: iteration count '${fields[1]}' overflows u64"),
+    }
+    if iters > I64_MAX_U64 {
+        fail fmt_err("line ${line_no}: iteration count exceeds i64 max")
+    }
+    let idx: u64 = 2
+    while idx < fields.len() {
+        let raw_val = fields[idx].clone()
+        let unit = fields[idx + 1].clone()
+        let val = std.num.parse_f64(raw_val) catch {
+            std.Malformed { .. } => fail fmt_err("line ${line_no}: invalid metric value '${raw_val}' for unit '${unit}'")
+        }
+        validate_metric(unit, val) catch {
+            FormatError { message } => fail fmt_err("line ${line_no}: ${message}")
+        }
+        idx += 2
+    }
+}
+
+priv fn is_header_candidate(line: str) -> bool {
+    if line.is_empty() {
+        return false
+    }
+    for c in line.chars() {
+        if !is_lower_scalar(c) {
+            return false
+        }
+        break
+    }
+    let colon = line.find(":") catch { NotFound { .. } => return false }
+    if colon == 0 {
+        return false
+    }
+    let key = line[0..colon].clone()
+    for c in key.chars() {
+        if is_upper_scalar(c) || is_whitespace_scalar(c) || is_control_scalar(c) {
+            return false
+        }
+    }
+    // Go 14313 treats `key:` or `key: value` as a configuration line, never `key:value` without space.
+    colon + 1 == line.len() || is_ascii_field_sep(line.byte(colon + 1))
+}
+
+/// Validates a `benchfmt` text stream against Go proposal 14313 syntax.
+///
+/// When `strict` is `false`, blank lines and non-matching chatter such as `PASS` are
+/// counted as `ignored`, matching `benchstat`. When `strict` is `true`, non-empty lines
+/// that are neither headers nor benchmark records fail validation.
+pub fn validate_text(text: str, strict: bool) -> ValidationSummary fails { FormatError } {
+    let headers: u64 = 0
+    let records: u64 = 0
+    let ignored: u64 = 0
+    let line_no: u64 = 0
+    let lines = text.lines()
+    for raw_line in lines {
+        line_no += 1
+        let line = strip_trailing_cr(raw_line)
+        if line.is_empty() {
+            ignored += 1
+        } else if is_benchmark_line_prefix(line) {
+            validate_benchmark_line(line, line_no)?
+            records += 1
+        } else if is_header_candidate(line) {
+            let colon = line.find(":") catch { NotFound { .. } => 0 }
+            let key = line[0..colon].clone()
+            validate_header_key(key) catch {
+                FormatError { message } => fail fmt_err("line ${line_no}: ${message}")
+            }
+            headers += 1
+        } else if strict {
+            fail fmt_err("line ${line_no}: unrecognized benchfmt line '${line}'")
+        } else {
+            ignored += 1
+        }
+    }
+    ValidationSummary { headers, records, ignored }
+}

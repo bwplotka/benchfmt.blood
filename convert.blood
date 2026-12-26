@@ -1,0 +1,479 @@
+/// Converters from Blood benchmark JSON outputs to Go `benchfmt` text.
+///
+/// Supports:
+/// - `std.perf.BenchReport` values directly
+/// - `blood bench --json` envelopes (`{"ok":true,"benchmarks":[...]}`)
+/// - `blood bench --save` JSONL snapshots (`{"v":1,"rows":[...]}`)
+/// - `apps/bbench` `bbench.v1` JSON reports (`{"schema":"bbench.v1","results":[...]}`)
+namespace benchfmt
+
+/// Options shared by the `blood` and `bbench` JSON converters.
+@derive(std.Eq, std.Show)
+pub struct ConvertOptions {
+    /// Overrides the `pkg:` header line (defaults to `"blood"` or `"bbench"`).
+    pub pkg: Option<str> = .None,
+    /// Overrides the optional `-N` CPU suffix on emitted benchmark names.
+    pub cpu_procs: Option<u64> = .None,
+    /// Include hardware PMU counter metrics (`instr/op`, `cyc/op`, `branch-misses/op`, `cache-misses/op`).
+    pub include_hw: bool = false,
+    /// Include Blood's `buffer-copies/op` metric when converting `blood bench` data.
+    pub include_copies: bool = false,
+    /// Include `peak-rss-B` when converting `bbench` or `blood bench` data.
+    pub include_rss: bool = false,
+    /// Include disqualified `bbench` commands (skipped by default).
+    pub include_disqualified: bool = false,
+    /// Omit the `goos`/`goarch`/`pkg`/`cpu` header block.
+    pub no_header: bool = false,
+}
+
+priv fn push_optional_metric(mut metrics: Vec<Metric>, unit: str, val: Option<f64>) {
+    if val is .Some(v) && v.is_finite() {
+        metrics.push(Metric { unit: unit.clone(), value: v })
+    }
+}
+
+priv fn round_nonneg_u64(x: f64) -> Option<u64> {
+    if !x.is_finite() || x < 0.0 || x >= 18_446_744_073_709_551_616.0 {
+        return .None
+    }
+    .Some((x + 0.5).to_u64())
+}
+
+/// Converts an in-memory `std.perf.BenchReport` into one `benchfmt` line per recorded batch.
+///
+/// NOTE: `std.perf.Bencher.finish` collapses per-batch allocations, heap bytes, buffer copies,
+/// and hardware PMU deltas into aggregate means, so each emitted line receives the exact
+/// batch `ns/op` alongside the report's aggregated allocation and counter averages.
+pub fn convert_report(report: std.perf.BenchReport, opts: ConvertOptions) -> str fails { FormatError } {
+    let iters: u64 = if report.stats.iters_per_sample == 0 { 1 } else { report.stats.iters_per_sample }
+    let alloc_bytes = round_nonneg_u64(report.stats.heap_bytes_per_iter)
+    let allocs = round_nonneg_u64(report.stats.allocs_per_iter)
+    let extras: Vec<Metric> = []
+    if opts.include_copies {
+        push_optional_metric(mut extras, "buffer-copies/op", .Some(report.stats.buffer_copies_per_iter))
+    }
+    if opts.include_hw {
+        if report.hw is .Some(hw) {
+            push_optional_metric(mut extras, "instr/op", hw.instr_per_iter)
+            push_optional_metric(mut extras, "cyc/op", hw.cycles_per_iter)
+            push_optional_metric(mut extras, "branch-misses/op", hw.branch_misses_per_iter)
+            push_optional_metric(mut extras, "cache-misses/op", hw.cache_misses_per_iter)
+        }
+    }
+    if opts.include_rss {
+        if report.peak_rss_bytes is .Some(rss) {
+            extras.push(Metric { unit: "peak-rss-B", value: rss.to_f64() })
+        }
+    }
+
+    let out = std.text.with_capacity(256)
+    if report.batch_ns.is_empty() {
+        let rec = Record {
+            name: report.name.clone(),
+            cpu_procs: opts.cpu_procs,
+            iterations: iters,
+            ns_per_op: report.stats.median_ns_per_iter,
+            mb_per_sec: report.mb_per_sec,
+            alloc_bytes_per_op: alloc_bytes,
+            allocs_per_op: allocs,
+            extra_metrics: extras,
+        }
+        out.push(format_record(rec)?)
+        return out
+    }
+
+    for batch_total_ns in report.batch_ns {
+        let ns_per_op = batch_total_ns.to_f64() / iters.to_f64()
+        let mb_per_sec: Option<f64> = match report.bytes_per_iter {
+            .Some(b) => if ns_per_op > 0.0 {
+                .Some((b.to_f64() * 1000.0) / ns_per_op)
+            } else {
+                .None
+            },
+            .None => report.mb_per_sec,
+        }
+        let rec = Record {
+            name: report.name.clone(),
+            cpu_procs: opts.cpu_procs,
+            iterations: iters,
+            ns_per_op,
+            mb_per_sec,
+            alloc_bytes_per_op: alloc_bytes,
+            allocs_per_op: allocs,
+            extra_metrics: extras.clone(),
+        }
+        out.push(format_record(rec)?)
+    }
+    out
+}
+
+priv fn json_get_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let val = obj.get(key) catch { NotFound { .. } => return .None }
+    .Some(val)
+}
+
+priv fn json_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = json_get_opt(obj, key) else { return .None }
+    v.as_str()
+}
+
+priv fn json_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = json_get_opt(obj, key) else { return .None }
+    v.as_u64()
+}
+
+priv fn json_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = json_get_opt(obj, key) else { return .None }
+    v.as_f64()
+}
+
+priv fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = json_get_opt(obj, key) else { return .None }
+    v.as_bool()
+}
+
+priv fn json_u64_list(obj: std.json.Value, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(v) = json_get_opt(obj, key) else { return out }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_u64() is .Some(n) {
+                    out.push(n)
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn convert_report_value(val: std.json.Value, opts: ConvertOptions) -> str fails { FormatError } {
+    let .Some(name) = json_str(val, "name") else {
+        fail FormatError { message: "blood bench report missing string field 'name'" }
+    }
+    let .Some(stats) = json_get_opt(val, "stats") else {
+        fail FormatError { message: "blood bench report '${name}' missing object field 'stats'" }
+    }
+    let iters: u64 = match json_u64(stats, "iters_per_sample") {
+        .Some(n) => if n == 0 { 1 } else { n },
+        .None => 1,
+    }
+    let median_ns: f64 = json_f64(stats, "median_ns_per_iter") ?? 0.0
+    let allocs_f = json_f64(stats, "allocs_per_iter") ?? 0.0
+    let heap_f = json_f64(stats, "heap_bytes_per_iter") ?? 0.0
+    let copies_f = json_f64(stats, "buffer_copies_per_iter") ?? 0.0
+    let bytes_per_iter = json_u64(val, "bytes_per_iter")
+    let mb_per_sec = json_f64(val, "mb_per_sec")
+    let peak_rss = json_u64(val, "peak_rss_bytes")
+    let batches = json_u64_list(val, "batch_ns")
+
+    let hw_stats: Option<std.perf.BenchHwStats> = match json_get_opt(val, "hw") {
+        .Some(hw) => match hw {
+            .Object { .. } => .Some(std.perf.BenchHwStats {
+                instr_per_iter: json_f64(hw, "instr_per_iter"),
+                cycles_per_iter: json_f64(hw, "cycles_per_iter"),
+                branch_misses_per_iter: json_f64(hw, "branch_misses_per_iter"),
+                cache_misses_per_iter: json_f64(hw, "cache_misses_per_iter"),
+            }),
+            _ => .None,
+        },
+        .None => .None,
+    }
+
+    let report = std.perf.BenchReport {
+        name,
+        stats: std.perf.BenchStats {
+            samples: json_u64(stats, "samples") ?? batches.len(),
+            iters_per_sample: iters,
+            total_iters: json_u64(stats, "total_iters") ?? iters,
+            total_ns: json_u64(stats, "total_ns") ?? 0,
+            min_ns_per_iter: json_f64(stats, "min_ns_per_iter") ?? median_ns,
+            median_ns_per_iter: median_ns,
+            mean_ns_per_iter: json_f64(stats, "mean_ns_per_iter") ?? median_ns,
+            p95_ns_per_iter: json_f64(stats, "p95_ns_per_iter") ?? median_ns,
+            max_ns_per_iter: json_f64(stats, "max_ns_per_iter") ?? median_ns,
+            allocs_per_iter: allocs_f,
+            heap_bytes_per_iter: heap_f,
+            buffer_copies_per_iter: copies_f,
+        },
+        bytes_per_iter,
+        mb_per_sec,
+        hw: hw_stats,
+        rss_bytes: json_u64(val, "rss_bytes"),
+        peak_rss_bytes: peak_rss,
+        checksum: json_u64(val, "checksum") ?? 0,
+        batch_ns: batches,
+    }
+    convert_report(report, opts)?
+}
+
+priv fn convert_baseline_row(row: std.json.Value, opts: ConvertOptions) -> str fails { FormatError } {
+    let .Some(name) = json_str(row, "name") else {
+        fail FormatError { message: "blood bench baseline row missing string field 'name'" }
+    }
+    let iters: u64 = match json_u64(row, "ips") {
+        .Some(n) => if n == 0 { 1 } else { n },
+        .None => 1,
+    }
+    let median_ns: f64 = json_f64(row, "median_ns") ?? 0.0
+    let alloc_bytes = round_nonneg_u64(json_f64(row, "heap_bytes") ?? 0.0)
+    let allocs = round_nonneg_u64(json_f64(row, "allocs") ?? 0.0)
+    let extras: Vec<Metric> = []
+    if opts.include_copies {
+        push_optional_metric(mut extras, "buffer-copies/op", json_f64(row, "buffer_copies"))
+    }
+    if opts.include_hw {
+        push_optional_metric(mut extras, "instr/op", json_f64(row, "insts"))
+        push_optional_metric(mut extras, "cyc/op", json_f64(row, "cycles"))
+    }
+    if opts.include_rss {
+        if json_u64(row, "peak_rss_bytes") is .Some(rss) {
+            extras.push(Metric { unit: "peak-rss-B", value: rss.to_f64() })
+        }
+    }
+    let batches = json_u64_list(row, "batch_ns")
+    let out = std.text.with_capacity(256)
+    if batches.is_empty() {
+        let rec = Record {
+            name,
+            cpu_procs: opts.cpu_procs,
+            iterations: iters,
+            ns_per_op: median_ns,
+            alloc_bytes_per_op: alloc_bytes,
+            allocs_per_op: allocs,
+            extra_metrics: extras,
+        }
+        out.push(format_record(rec)?)
+        return out
+    }
+    for batch_total_ns in batches {
+        let rec = Record {
+            name: name.clone(),
+            cpu_procs: opts.cpu_procs,
+            iterations: iters,
+            ns_per_op: batch_total_ns.to_f64() / iters.to_f64(),
+            alloc_bytes_per_op: alloc_bytes,
+            allocs_per_op: allocs,
+            extra_metrics: extras.clone(),
+        }
+        out.push(format_record(rec)?)
+    }
+    out
+}
+
+priv fn convert_blood_object(val: std.json.Value, default_header: Header, opts: ConvertOptions) -> (Option<Header>, str) fails { FormatError } {
+    if json_get_opt(val, "benchmarks") is .Some(list) {
+        let body = std.text.with_capacity(512)
+        match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    body.push(convert_report_value(items[i].clone(), opts)?)
+                }
+            },
+            _ => fail FormatError { message: "expected 'benchmarks' to be a JSON array" },
+        }
+        return (.None, body)
+    }
+    if json_get_opt(val, "rows") is .Some(list) {
+        let hdr = default_header.clone()
+        if json_str(val, "head") is .Some(head) && !head.trim().is_empty() {
+            hdr.extra.push(HeaderField { key: "commit", value: head.trim() })
+        }
+        if json_str(val, "target") is .Some(target) && !target.trim().is_empty() {
+            hdr.extra.push(HeaderField { key: "target", value: target.trim() })
+        }
+        let body = std.text.with_capacity(512)
+        match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    body.push(convert_baseline_row(items[i].clone(), opts)?)
+                }
+            },
+            _ => fail FormatError { message: "expected 'rows' to be a JSON array" },
+        }
+        return (.Some(hdr), body)
+    }
+    if json_get_opt(val, "baseline") is .Some(base) {
+        let res = convert_blood_object(base, default_header, opts)?
+        return res
+    }
+    if json_get_opt(val, "stats") is .Some(_) {
+        let chunk = convert_report_value(val, opts)?
+        return (.None, chunk)
+    }
+    fail FormatError { message: "unrecognized blood bench JSON object (expected 'benchmarks', 'rows', 'baseline', or 'stats')" }
+}
+
+/// Converts `blood bench --json`, `blood bench --save` JSONL, or verdict JSON into `benchfmt`
+/// using the supplied default [[Header]] (pure, no host OS or architecture syscalls).
+pub fn convert_blood_json_with(text: str, default_header: Header, opts: ConvertOptions) -> str fails { FormatError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail FormatError { message: "empty blood bench JSON input" }
+    }
+    let single: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let header: Header = default_header.clone()
+    let out = std.text.with_capacity(512)
+    let body = std.text.with_capacity(512)
+    let wrote_header_meta: bool = false
+
+    if single is .Some(val) {
+        let (maybe_hdr, chunk) = convert_blood_object(val, default_header, opts)?
+        if maybe_hdr is .Some(h) {
+            header = h
+            wrote_header_meta = true
+        }
+        body.push(chunk)
+    } else {
+        // Parse newline-delimited JSONL snapshots written by `blood bench --save`.
+        let lines = trimmed.lines()
+        let line_no: u64 = 0
+        for raw_line in lines {
+            line_no += 1
+            let line = raw_line.trim()
+            if line.is_empty() {
+                continue
+            }
+            let val = std.json.decode<std.json.Value>(line) catch {
+                std.json.Bad { .. } => fail FormatError { message: "line ${line_no}: invalid JSON" }
+            }
+            let (maybe_hdr, chunk) = convert_blood_object(val, default_header, opts)?
+            if !wrote_header_meta {
+                if maybe_hdr is .Some(h) {
+                    header = h
+                    wrote_header_meta = true
+                }
+            }
+            body.push(chunk)
+        }
+    }
+
+    if !opts.no_header {
+        out.push(format_header(header)?)
+    }
+    out.push(body)
+    out
+}
+
+/// Converts `blood bench --json`, `blood bench --save` JSONL, or verdict JSON into `benchfmt`.
+pub fn convert_blood_json(text: str, opts: ConvertOptions) -> str fails { FormatError } {
+    let pkg_name = match opts.pkg { .Some(p) => p.clone(), .None => "blood" }
+    convert_blood_json_with(text, detect_header(pkg_name), opts)?
+}
+
+priv fn normalize_goos(raw: str) -> str {
+    let s = raw.trim()
+    if s == "macos" || s == "macOS" { "darwin" }
+    else if s == "Linux" { "linux" }
+    else if s == "Windows" { "windows" }
+    else { s }
+}
+
+priv fn normalize_goarch(raw: str) -> str {
+    let s = raw.trim()
+    if s == "x86_64" { "amd64" }
+    else if s == "aarch64" { "arm64" }
+    else { s }
+}
+
+/// Converts an `apps/bbench` `bbench.v1` JSON report into one `benchfmt` line per timed sample
+/// using the supplied default [[Header]] (pure, overridden by `host` fields in the report).
+pub fn convert_bbench_json_with(text: str, default_header: Header, opts: ConvertOptions) -> str fails { FormatError } {
+    let val = std.json.decode<std.json.Value>(text.trim()) catch {
+        std.json.Bad { .. } => fail FormatError { message: "invalid bbench JSON input" }
+    }
+    let header = default_header.clone()
+    if json_get_opt(val, "host") is .Some(host) {
+        if json_str(host, "os") is .Some(os) && !os.trim().is_empty() {
+            header.goos = normalize_goos(os)
+        }
+        if json_str(host, "arch") is .Some(arch) && !arch.trim().is_empty() {
+            header.goarch = normalize_goarch(arch)
+        }
+        if json_str(host, "cpu") is .Some(cpu) && !cpu.trim().is_empty() {
+            header.cpu = .Some(cpu.trim())
+        }
+    }
+    if json_str(val, "publication_tier") is .Some(tier) && !tier.trim().is_empty() {
+        header.extra.push(HeaderField { key: "tier", value: tier.trim() })
+    }
+
+    let .Some(results) = json_get_opt(val, "results") else {
+        fail FormatError { message: "bbench JSON missing 'results' array" }
+    }
+    let out = std.text.with_capacity(512)
+    if !opts.no_header {
+        out.push(format_header(header)?)
+    }
+    match results {
+        .List { items } => {
+            for ri in 0..items.len() {
+                let row = items[ri].clone()
+                let disqualified = json_bool(row, "disqualified") ?? false
+                if disqualified && !opts.include_disqualified {
+                    continue
+                }
+                let .Some(name) = json_str(row, "name") else {
+                    fail FormatError { message: "bbench result missing string field 'name'" }
+                }
+                let input_bytes = json_u64(row, "bytes")
+                let .Some(samples) = json_get_opt(row, "samples") else {
+                    continue
+                }
+                match samples {
+                    .List { items: s_items } => {
+                        for si in 0..s_items.len() {
+                            let sample = s_items[si].clone()
+                            let .Some(wall_ns) = json_u64(sample, "wall_ns") else { continue }
+                            let mb_per_sec: Option<f64> = match input_bytes {
+                                .Some(b) => if wall_ns > 0 {
+                                    .Some((b.to_f64() * 1000.0) / wall_ns.to_f64())
+                                } else {
+                                    .None
+                                },
+                                .None => .None,
+                            }
+                            let extras: Vec<Metric> = []
+                            if opts.include_rss {
+                                if json_u64(sample, "peak_rss_bytes") is .Some(rss) {
+                                    extras.push(Metric { unit: "peak-rss-B", value: rss.to_f64() })
+                                }
+                            }
+                            if opts.include_hw {
+                                if json_get_opt(sample, "hw") is .Some(hw) {
+                                    push_optional_metric(mut extras, "instr/op", json_f64(hw, "instructions"))
+                                    push_optional_metric(mut extras, "cyc/op", json_f64(hw, "cycles"))
+                                    push_optional_metric(mut extras, "branch-misses/op", json_f64(hw, "branch_misses"))
+                                    push_optional_metric(mut extras, "cache-misses/op", json_f64(hw, "cache_misses"))
+                                }
+                            }
+                            let rec = Record {
+                                name: name.clone(),
+                                cpu_procs: opts.cpu_procs,
+                                iterations: 1,
+                                ns_per_op: wall_ns.to_f64(),
+                                mb_per_sec,
+                                extra_metrics: extras,
+                            }
+                            out.push(format_record(rec)?)
+                        }
+                    },
+                    _ => fail FormatError { message: "bbench result '${name}' has non-array 'samples'" },
+                }
+            }
+        },
+        _ => fail FormatError { message: "expected 'results' to be a JSON array" },
+    }
+    out
+}
+
+/// Converts an `apps/bbench` `bbench.v1` JSON report into one `benchfmt` line per timed sample.
+pub fn convert_bbench_json(text: str, opts: ConvertOptions) -> str fails { FormatError } {
+    let pkg_name = match opts.pkg { .Some(p) => p.clone(), .None => "bbench" }
+    convert_bbench_json_with(text, detect_header(pkg_name), opts)?
+}

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    name: Blood (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18
+          echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, and test
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test
+
+      - name: Build CLI and verify with benchstat
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Run CLI and benchstat smoke test
+        run: |
+          go install golang.org/x/perf/cmd/benchstat@latest
+          blood build -o ./benchfmt
+          printf '%s\n' '{"ok":true,"benchmarks":[{"name":"Copy/lang=blood","stats":{"samples":2,"iters_per_sample":1000,"total_iters":2000,"total_ns":18000,"min_ns_per_iter":8.0,"median_ns_per_iter":9.0,"mean_ns_per_iter":9.0,"p95_ns_per_iter":10.0,"max_ns_per_iter":10.0,"allocs_per_iter":1.0,"heap_bytes_per_iter":32.0,"buffer_copies_per_iter":0.0},"bytes_per_iter":32,"batch_ns":[8000,10000]}]}' | ./benchfmt blood --pkg ci --cpu 2 --copies > /tmp/old.txt
+          printf '%s\n' '{"ok":true,"benchmarks":[{"name":"Copy/lang=blood","stats":{"samples":2,"iters_per_sample":1000,"total_iters":2000,"total_ns":22000,"min_ns_per_iter":10.0,"median_ns_per_iter":11.0,"mean_ns_per_iter":11.0,"p95_ns_per_iter":12.0,"max_ns_per_iter":12.0,"allocs_per_iter":1.0,"heap_bytes_per_iter":32.0,"buffer_copies_per_iter":0.0},"bytes_per_iter":32,"batch_ns":[10000,12000]}]}' | ./benchfmt blood --pkg ci --cpu 2 --copies > /tmp/new.txt
+          ./benchfmt validate --strict /tmp/old.txt
+          ./benchfmt validate --strict /tmp/new.txt
+          "$(go env GOPATH)/bin/benchstat" /tmp/old.txt /tmp/new.txt

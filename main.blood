@@ -1,0 +1,146 @@
+/// CLI entrypoint for converting Blood benchmark JSON to `benchfmt` and validating `benchfmt` files.
+namespace benchfmt
+
+priv const MAX_STDIN_BYTES: u64 = 268_435_456
+
+/// Prints CLI usage instructions.
+pub fn cli_usage() -> str {
+    let s = "Usage: benchfmt <command> [OPTIONS] [FILE]\n\n"
+    s.push("Commands:\n")
+    s.push("  blood [FILE]       Convert `blood bench --json` or `--save` JSONL to benchfmt.\n")
+    s.push("  bbench [FILE]      Convert `bbench` v1 JSON to benchfmt.\n")
+    s.push("  validate [FILE]    Verify a benchfmt stream against Go proposal 14313.\n\n")
+    s.push("Convert options:\n")
+    s.push("  --pkg PKG          Override pkg: header line.\n")
+    s.push("  --cpu N            Set -N CPU suffix on benchmark names.\n")
+    s.push("  --hw               Include hardware PMU metrics when present.\n")
+    s.push("  --copies           Include buffer-copies/op (blood).\n")
+    s.push("  --rss              Include peak-rss-B when present.\n")
+    s.push("  --all              Include disqualified commands (bbench).\n")
+    s.push("  --no-header        Omit goos/goarch/pkg/cpu header lines.\n\n")
+    s.push("Validate options:\n")
+    s.push("  --strict           Reject non-empty lines that are not headers or benchmark records.\n")
+    s
+}
+
+priv fn read_input(path: Option<str>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    match path {
+        .Some(p) => if p == "-" {
+            std.sys.Stdio.read_all_bytes(MAX_STDIN_BYTES)?.into_str()?
+        } else {
+            std.sys.Fs.read_text(p)?
+        },
+        .None => std.sys.Stdio.read_all_bytes(MAX_STDIN_BYTES)?.into_str()?,
+    }
+}
+
+priv fn parse_convert_cli(args: [str], start: u64) -> (ConvertOptions, Option<str>, bool) fails { FormatError } {
+    let opts = ConvertOptions {}
+    let file: Option<str> = .None
+    let strict: bool = false
+    let i = start
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--hw" {
+            opts.include_hw = true
+        } else if arg == "--copies" {
+            opts.include_copies = true
+        } else if arg == "--rss" {
+            opts.include_rss = true
+        } else if arg == "--all" {
+            opts.include_disqualified = true
+        } else if arg == "--no-header" {
+            opts.no_header = true
+        } else if arg == "--strict" {
+            strict = true
+        } else if arg == "--pkg" || arg.starts_with("--pkg=") {
+            let (flag, inline) = split_flag_eq(arg)
+            let (val, next_i) = take_flag_value(args, mut i, flag, inline)?
+            i = next_i
+            opts.pkg = .Some(val)
+        } else if arg == "--cpu" || arg.starts_with("--cpu=") {
+            let (flag, inline) = split_flag_eq(arg)
+            let (val, next_i) = take_flag_value(args, mut i, flag, inline)?
+            i = next_i
+            opts.cpu_procs = .Some(parse_pos_u64(val, flag)?)
+        } else if arg != "-" && arg.starts_with("-") {
+            fail FormatError { message: "unknown flag '${arg}'" }
+        } else if file.is_none() {
+            file = .Some(arg)
+        } else {
+            fail FormatError { message: "unexpected extra argument '${arg}'" }
+        }
+        i += 1
+    }
+    (opts, file, strict)
+}
+
+priv fn write_stdout(text: str, ok_code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("benchfmt: failed to write stdout")
+            return 1
+        }
+    }
+    ok_code
+}
+
+/// Runs the `benchfmt` CLI using injected `Fs` and `Stdio` services and returns an exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        return write_stdout(cli_usage(), if args.is_empty() { 2 } else { 0 })
+    }
+    let cmd = args[0].clone()
+    if cmd != "blood" && cmd != "bbench" && cmd != "validate" {
+        std.sys.Stdio.eprintln("benchfmt: unknown command '${cmd}'")
+        return 2
+    }
+    let (opts, file, strict) = parse_convert_cli(args, 1) catch {
+        FormatError { message } => {
+            std.sys.Stdio.eprintln("benchfmt: ${message}")
+            return 2
+        }
+    }
+    let input = read_input(file) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("benchfmt: failed to read input")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("benchfmt: input is not valid UTF-8")
+            return 1
+        },
+    }
+    if cmd == "blood" {
+        let out = convert_blood_json(input, opts) catch {
+            FormatError { message } => {
+                std.sys.Stdio.eprintln("benchfmt: ${message}")
+                return 1
+            }
+        }
+        write_stdout(out, 0)
+    } else if cmd == "bbench" {
+        let out = convert_bbench_json(input, opts) catch {
+            FormatError { message } => {
+                std.sys.Stdio.eprintln("benchfmt: ${message}")
+                return 1
+            }
+        }
+        write_stdout(out, 0)
+    } else {
+        let summary = validate_text(input, strict) catch {
+            FormatError { message } => {
+                std.sys.Stdio.eprintln("benchfmt: ${message}")
+                return 1
+            }
+        }
+        write_stdout("ok: ${summary.headers} headers, ${summary.records} records, ${summary.ignored} ignored\n", 0)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}
